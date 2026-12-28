@@ -620,11 +620,19 @@ function reverseInventoryForTx(t) {
     return;
   }
 
-  // 收银台收入 → 兑换店库存
-  if (desc.includes('[收银台]') && t.currency) {
+  // 收银台收付 → 对应板块库存
+  if (desc.includes('[收银台]')) {
+    let amt = origAmt;
+    let cur = t.currency;
+    // 金额若为0，从摘要解析：…收入 1000 MGA / …支出 500 CNY
+    if (!amt || amt <= 0) {
+      const m = desc.match(/(?:收入|支出)\s+([\d.]+)\s+(\w+)/);
+      if (m) { amt = parseFloat(m[1]) || 0; cur = m[2] || cur; }
+    }
+    if (!cur || !amt) return;
     const segInv = getSegInv(t.segment || 'exchange');
-    if (t.type === '收入') segInv[t.currency] = (segInv[t.currency] || 0) - origAmt;
-    else segInv[t.currency] = (segInv[t.currency] || 0) + origAmt;
+    if (t.type === '收入' || desc.includes('收入')) segInv[cur] = (segInv[cur] || 0) - amt;
+    else segInv[cur] = (segInv[cur] || 0) + amt;
     saveInventory();
     return;
   }
@@ -640,8 +648,15 @@ function reverseInventoryForTx(t) {
 
 async function deleteTx(id) {
   if (!confirm('确定撤单？撤单后记录保留、库存自动回滚')) return;
-  const t = state.transactions.find(x => x.id == id);
-  if (!t) return;
+  if (id === undefined || id === null || id === '' || id === 'undefined') {
+    alert('找不到订单编号，请到「明细账本」刷新后再撤单');
+    return;
+  }
+  const t = state.transactions.find(x => String(x.id) === String(id));
+  if (!t) {
+    alert('未找到该记录，请刷新页面后再试');
+    return;
+  }
   if ((t.desc || '').includes('[已撤单]')) { alert('该单已撤'); return; }
 
   try {
@@ -1837,6 +1852,10 @@ function renderExchange() {
         <button class="btn btn-danger" style="margin-top:10px;width:100%" onclick="saveFxExpense()">保存支出</button>
       </div>
     </div>
+    <div style="margin-top:14px">
+      <h3 style="font-size:14px;margin-bottom:8px">最近收银台记录</h3>
+      ${renderRecentCashier()}
+    </div>
   </div>
   
   <div class="card">
@@ -1852,16 +1871,43 @@ function renderRecentExchange() {
     .slice(0, 10);
   if (!list.length) return '<div class="empty">暂无换汇记录</div>';
   return `<div style="overflow-x:auto"><table>
-    <thead><tr><th>日期</th><th>板块</th><th>摘要</th><th>人民币利润</th></tr></thead>
+    <thead><tr><th>日期</th><th>板块</th><th>摘要</th><th>金额</th></tr></thead>
     <tbody>${list.map(t => {
       const seg = getSegment(t.segment);
-      const rmb = toRMB(t.amount, t.currency);
-      const profit = t.type === '收入' ? rmb : -rmb;
       return `<tr>
         <td>${t.date}</td>
         <td><span class="segment-tag" style="background:${seg.color}22;color:${seg.color}">${seg.short}</span></td>
-        <td>${t.desc}</td>
-        <td class="${profit>=0?'positive':'negative'}">${formatAmt(profit, 'CNY')}</td>
+        <td style="font-size:12px">${t.desc||''}</td>
+        <td class="${t.type==='收入'?'positive':'negative'}">${formatAmt(t.amount, t.currency)}</td>
+      </tr>`;
+    }).join('')}</tbody>
+  </table></div>`;
+}
+
+function renderRecentCashier() {
+  const list = getVisibleTransactions()
+    .filter(t => t.desc && t.desc.includes('[收银台]') && !t.desc.includes('[已撤单]'))
+    .sort((a,b) => (b.date||'').localeCompare(a.date||'') || String(b.id).localeCompare(String(a.id)))
+    .slice(0, 20);
+  if (!list.length) return '<div class="empty">暂无收银台记录</div>';
+  const isAdmin = currentUser && currentUser.role === 'admin';
+  return `<div style="overflow-x:auto"><table>
+    <thead><tr><th>日期</th><th>板块</th><th>类型</th><th>摘要</th><th>金额</th><th>操作</th></tr></thead>
+    <tbody>${list.map(t => {
+      const seg = getSegment(t.segment);
+      const tid = t.id != null ? t.id : '';
+      return `<tr>
+        <td>${t.date||''}</td>
+        <td><span class="segment-tag" style="background:${seg.color}22;color:${seg.color}">${seg.short}</span></td>
+        <td><span class="badge ${t.type==='收入'?'badge-income':'badge-expense'}">${t.type}</span></td>
+        <td style="font-size:12px">${t.desc||t.category||''}</td>
+        <td class="${t.type==='收入'?'positive':'negative'}">${formatAmt(t.amount, t.currency)}</td>
+        <td>
+          ${isAdmin
+            ? `<button class="btn btn-sm" onclick="editTx('${tid}')">改</button>
+               <button class="btn btn-sm btn-danger" onclick="deleteTx('${tid}')">撤单</button>`
+            : `<button class="btn btn-sm" style="background:#F39C12;color:white" onclick="markError('${tid}')">标错</button>`}
+        </td>
       </tr>`;
     }).join('')}</tbody>
   </table></div>`;
@@ -2153,7 +2199,7 @@ function renderEntry() {
 
 function renderEntryRecords() {
   const list = state.transactions
-    .filter(t => !t.desc || (!t.desc.includes('[换汇]') && !t.desc.includes('[物流]') && !t.desc.includes('[烟酒]') && !t.desc.includes('[已撤单]')))
+    .filter(t => t.desc && t.desc.includes('[收银台]') ? !t.desc.includes('[已撤单]') : (!t.desc || (!t.desc.includes('[换汇]') && !t.desc.includes('[物流]') && !t.desc.includes('[烟酒]') && !t.desc.includes('[已撤单]'))))
     .sort((a,b) => b.date.localeCompare(a.date))
     .slice(0, 15);
   if (!list.length) return '<div class="empty">暂无记录</div>';
