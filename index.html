@@ -535,12 +535,23 @@ function markError(id) {
 function editTx(id) {
   const t = state.transactions.find(x => x.id == id);
   if (!t) return;
+  if ((t.desc || '').includes('[已撤单]')) { alert('已撤单不可改，请重新录入'); return; }
   const newAmt = prompt('修改金额（当前：' + t.amount + '）：', t.amount);
   if (newAmt === null) return;
   const amt = parseFloat(newAmt);
   if (isNaN(amt) || amt <= 0) { alert('金额无效'); return; }
   const newDesc = prompt('修改摘要（当前：' + (t.desc||'') + '）：', t.desc || '');
   if (newDesc === null) return;
+
+  // 普通货币库存：按差额调整（换汇成对记录建议撤单重录）
+  const oldAmt = Number(t.amount) || 0;
+  const delta = amt - oldAmt;
+  if (delta !== 0 && t.segment && t.currency && !(t.desc||'').includes('[换汇]') && !(t.desc||'').includes('[烟酒]')) {
+    const segInv = getSegInv(t.segment);
+    if (t.type === '收入') segInv[t.currency] = (segInv[t.currency] || 0) + delta;
+    else segInv[t.currency] = (segInv[t.currency] || 0) - delta;
+    saveInventory();
+  }
   
   sbFetch('transactions?id=eq.' + id, {
     method: 'PATCH',
@@ -552,44 +563,122 @@ function editTx(id) {
   }).catch(e => alert('修改失败：' + e.message));
 }
 
+function reverseInventoryForTx(t) {
+  if (!t || (t.desc || '').includes('[已撤单]')) return;
+  const desc = t.desc || '';
+  const origAmt = Number(t.amount) || 0;
+
+  // 烟酒库存（按品名数量）
+  if (desc.includes('[烟酒]') && !desc.includes('[成本]')) {
+    const m = desc.match(/\[烟酒\][\s\S]*?(入库|销售)\s+(.+?)\s+(\d+)(?:\s|$|×)/);
+    if (m) {
+      const op = m[1], name = m[2].trim(), qty = parseInt(m[3]) || 0;
+      if (name && qty) {
+        const inv = getTobaccoInv();
+        if (op === '销售') inv[name] = (inv[name] || 0) + qty;
+        else if (op === '入库') inv[name] = (inv[name] || 0) - qty;
+        saveTobaccoInv(inv);
+      }
+    }
+    return;
+  }
+  // 成本行不改烟酒数量
+  if (desc.includes('[烟酒]') && desc.includes('[成本]')) return;
+
+  // 换汇：IN 调入 / OUT 调出，整笔反向一次
+  if (desc.includes('[换汇]') && desc.includes('IN:')) {
+    const segInv = getSegInv(t.segment);
+    const inMatch = desc.match(/IN:([\d.]+):(\w+)/);
+    const outMatch = desc.match(/OUT:([\d.]+):(\w+)/);
+    if (inMatch) {
+      const amt = parseFloat(inMatch[1]), cur = inMatch[2];
+      segInv[cur] = (segInv[cur] || 0) - amt;
+    }
+    if (outMatch) {
+      const amt = parseFloat(outMatch[1]), cur = outMatch[2];
+      segInv[cur] = (segInv[cur] || 0) + amt;
+    }
+    saveInventory();
+    return;
+  }
+
+  // 收银台收入 → 兑换店库存
+  if (desc.includes('[收银台]') && t.currency) {
+    const segInv = getSegInv(t.segment || 'exchange');
+    if (t.type === '收入') segInv[t.currency] = (segInv[t.currency] || 0) - origAmt;
+    else segInv[t.currency] = (segInv[t.currency] || 0) + origAmt;
+    saveInventory();
+    return;
+  }
+
+  // 普通货币库存
+  if (t.segment && t.currency && origAmt) {
+    const segInv = getSegInv(t.segment);
+    if (t.type === '收入') segInv[t.currency] = (segInv[t.currency] || 0) - origAmt;
+    else segInv[t.currency] = (segInv[t.currency] || 0) + origAmt;
+    saveInventory();
+  }
+}
+
 async function deleteTx(id) {
-  if (!confirm('确定撤单？撤单后记录保留但不再计入统计')) return;
+  if (!confirm('确定撤单？撤单后记录保留、库存自动回滚')) return;
   const t = state.transactions.find(x => x.id == id);
+  if (!t) return;
+  if ((t.desc || '').includes('[已撤单]')) { alert('该单已撤'); return; }
+
   try {
-    // 标记为已撤单，不删除
-    const newDesc = (t.desc || '') + ' [已撤单]';
-    await sbFetch('transactions?id=eq.' + id, { 
-      method: 'PATCH', 
+    // 先回滚库存（用撤单前金额）
+    reverseInventoryForTx(t);
+
+    const baseDesc = t.desc || '';
+    const newDesc = baseDesc + ' [已撤单]';
+    await sbFetch('transactions?id=eq.' + id, {
+      method: 'PATCH',
       body: JSON.stringify({ desc: newDesc, amount: 0 })
     });
-    // 撤单时反向调整库存
-    if (t && t.segment) {
-      const segInv = getSegInv(t.segment);
-      // 换汇记录：从摘要解析原始币种数量并反向
-      if (t.desc && t.desc.includes('[换汇]') && t.desc.includes('IN:')) {
-        const inMatch = t.desc.match(/IN:([\d.]+):(\w+)/);
-        const outMatch = t.desc.match(/OUT:([\d.]+):(\w+)/);
-        if (inMatch) {
-          const amt = parseFloat(inMatch[1]), cur = inMatch[2];
-          segInv[cur] = (segInv[cur] || 0) - amt;
-        }
-        if (outMatch) {
-          const amt = parseFloat(outMatch[1]), cur = outMatch[2];
-          segInv[cur] = (segInv[cur] || 0) + amt;
-        }
-      } else if (t.currency) {
-        // 普通记录
-        if (t.type === '收入') {
-          segInv[t.currency] = (segInv[t.currency] || 0) - t.amount;
-        } else {
-          segInv[t.currency] = (segInv[t.currency] || 0) + t.amount;
-        }
+
+    // 换汇成对记录：同摘要的另一笔一并标记撤单，避免重复回滚库存
+    if (baseDesc.includes('[换汇]') && baseDesc.includes('IN:')) {
+      const siblings = state.transactions.filter(x =>
+        x.id != id &&
+        x.desc &&
+        x.desc.includes('[换汇]') &&
+        !x.desc.includes('[已撤单]') &&
+        x.desc.includes('IN:') &&
+        x.date === t.date &&
+        x.segment === t.segment &&
+        x.desc.replace(/\s+/g,' ') === baseDesc.replace(/\s+/g,' ')
+      );
+      for (const s of siblings) {
+        await sbFetch('transactions?id=eq.' + s.id, {
+          method: 'PATCH',
+          body: JSON.stringify({ desc: (s.desc || '') + ' [已撤单]', amount: 0 })
+        });
       }
-      saveInventory();
     }
+
+    // 烟酒销售+成本成对：成本行一并撤单
+    if (baseDesc.includes('[烟酒]') && !baseDesc.includes('[成本]')) {
+      const costSibs = state.transactions.filter(x =>
+        x.id != id &&
+        x.desc &&
+        x.desc.includes('[烟酒]') &&
+        x.desc.includes('[成本]') &&
+        !x.desc.includes('[已撤单]') &&
+        x.date === t.date &&
+        x.desc.replace(' [成本]','').replace(/\s+/g,' ').includes(baseDesc.replace(/\s+/g,' ').slice(0, 40))
+      );
+      for (const s of costSibs) {
+        await sbFetch('transactions?id=eq.' + s.id, {
+          method: 'PATCH',
+          body: JSON.stringify({ desc: (s.desc || '') + ' [已撤单]', amount: 0 })
+        });
+      }
+    }
+
     await loadData();
     render();
-  } catch(e) { alert('删除失败：' + e.message); }
+  } catch(e) { alert('撤单失败：' + e.message); }
 }
 
 
@@ -1622,7 +1711,6 @@ async function saveLogistics() {
 }
 
 function renderExchange() {
-  setTimeout(calcOutCost, 50);
   // 换汇板块：使用设置中配置的列表
   const fxSegs = state.segments.filter(s => (state.fxSegments || []).includes(s.id));
   const allowed = currentUser && currentUser.role === "staff" 
@@ -1654,20 +1742,23 @@ function renderExchange() {
     <h2>货币库存</h2>
     <div>${invHtml}</div>
     <p style="font-size:11px;color:#7F8C8D;margin-top:6px">正数为持有，负数为透支。只有外币换回人民币才形成实际利润。</p>
-    ${canAdjustInv() ? `<div class="form-row" style="margin-top:10px">
-      <div><label>板块</label><select id="inv_seg2">${
-        state.segments.filter(s => (state.fxSegments||[]).includes(s.id))
-          .map(s=>`<option value="${s.id}">${s.short}</option>`).join('')
-      }</select></div>
-      <div><label>币种</label><select id="inv_cur2">${state.currencies.map(c=>`<option value="${c.code}">${c.code}</option>`).join('')}</select></div>
-      <div><label>设为数量</label><input type="number" id="inv_set2" step="0.01" placeholder="直接填目标数量"></div>
-      <div style="align-self:end"><button class="btn btn-primary" onclick="setInventory()">设置</button></div>
-    </div>
-    <p style="font-size:11px;color:#999;margin-top:4px">直接填写该板块该币种的正确库存数量</p>` : ''}
+    ${canAdjustInv() ? `<div style="margin-top:12px;padding:12px;background:#F8F9F9;border-radius:8px;border:1px dashed #ABB2B9">
+      <div style="font-size:13px;font-weight:600;margin-bottom:6px">手动校正库存（不影响明细/订单）</div>
+      <p style="font-size:11px;color:#7F8C8D;margin-bottom:8px">只改当前库存数字，不生成、不修改任何收支或换汇记录。</p>
+      <div class="form-row">
+        <div><label>板块</label><select id="inv_seg2">${
+          state.segments.filter(s => (state.fxSegments||[]).includes(s.id))
+            .map(s=>`<option value="${s.id}">${s.short}</option>`).join('')
+        }</select></div>
+        <div><label>币种</label><select id="inv_cur2">${state.currencies.map(c=>`<option value="${c.code}">${c.code}</option>`).join('')}</select></div>
+        <div><label>设为数量</label><input type="number" id="inv_set2" step="0.01" placeholder="目标库存总数"></div>
+        <div style="align-self:end"><button class="btn btn-primary" onclick="setInventory()">校正</button></div>
+      </div>
+    </div>` : ''}
   </div>
   <div class="card">
     <h2>换汇录入</h2>
-    <p style="font-size:12px;color:#7F8C8D;margin-bottom:12px">记录一笔换汇交易，自动计算利润并归入对应板块</p>
+    <p style="font-size:12px;color:#7F8C8D;margin-bottom:12px">手动录入：调入多少记多少，选对应币种即可。汇率选填，不填不显示、不换算。</p>
     <div class="form-row">
       <div><label>日期</label><input type="date" id="ex_date" value="${today()}"></div>
       <div><label>归属板块</label><select id="ex_seg">
@@ -1678,20 +1769,19 @@ function renderExchange() {
       </select></div>
     </div>
     <div style="background:#E8F6F3;padding:12px;border-radius:8px;margin-bottom:12px">
-      <div style="font-size:13px;font-weight:600;color:#148F77;margin-bottom:8px">收入（客户付出）</div>
+      <div style="font-size:13px;font-weight:600;color:#148F77;margin-bottom:8px">收入（客户付出 / 调入）</div>
       <div class="form-row">
-        <div><label>币种</label><select id="ex_in_cur" onchange="calcFromIncome();calcOutCost()">${state.currencies.map(c=>`<option value="${c.code}">${c.code} ${c.name}</option>`).join('')}</select></div>
-        <div><label>金额</label><input type="number" id="ex_in_amt" step="0.01" placeholder="客户付出的金额" oninput="calcFromIncome();calcOutCost('inAmt')"></div>
-        <div><label>进货汇率</label><input type="number" id="ex_in_rate" step="0.01" placeholder="如690" oninput="calcFromIncome()"></div>
+        <div><label>币种</label><select id="ex_in_cur">${state.currencies.map(c=>`<option value="${c.code}">${c.code} ${c.name}</option>`).join('')}</select></div>
+        <div><label>金额</label><input type="number" id="ex_in_amt" step="0.01" placeholder="调入多少就填多少"></div>
+        <div><label>汇率（选填）</label><input type="number" id="ex_in_rate" step="0.01" placeholder="不填则不记录"></div>
       </div>
     </div>
     <div style="background:#FDEBD0;padding:12px;border-radius:8px;margin-bottom:12px">
-      <div style="font-size:13px;font-weight:600;color:#E67E22;margin-bottom:8px">支出（你付出）</div>
+      <div style="font-size:13px;font-weight:600;color:#E67E22;margin-bottom:8px">支出（你付出 / 调出）</div>
       <div class="form-row">
-        <div><label>币种</label><select id="ex_out_cur" onchange="calcFromIncome();calcOutCost()">${state.currencies.map(c=>`<option value="${c.code}" ${c.code==='MGA'?'selected':''}>${c.code} ${c.name}</option>`).join('')}</select></div>
-        <div><label>金额</label><input type="number" id="ex_out_amt" step="0.01" placeholder="可手动修改" oninput="calcOutCost('outAmt')"></div>
-        <div><label>当日汇率</label><input type="number" id="ex_rate" step="0.01" oninput="calcOutCost('rate')" onchange="saveRateFromExchange()" title="修改后自动保存"></div>
-        <div><label>出货成本（自动）</label><input type="number" id="ex_out_cost" oninput="calcOutCost('cost')" step="0.01" placeholder="自动计算" readonly style="background:#f5f5f5"></div>
+        <div><label>币种</label><select id="ex_out_cur">${state.currencies.map(c=>`<option value="${c.code}" ${c.code==='MGA'?'selected':''}>${c.code} ${c.name}</option>`).join('')}</select></div>
+        <div><label>金额</label><input type="number" id="ex_out_amt" step="0.01" placeholder="调出多少就填多少"></div>
+        <div><label>汇率（选填）</label><input type="number" id="ex_rate" step="0.01" placeholder="不填则不记录" onchange="saveRateFromExchange()" title="填写后可同步到设置"></div>
       </div>
     </div>
     <div class="form-row">
@@ -1744,58 +1834,7 @@ function renderRecentExchange() {
 
 
 function calcFromIncome() {
-  const inCurEl = document.getElementById('ex_in_cur');
-  const inAmtEl = document.getElementById('ex_in_amt');
-  const inRateEl = document.getElementById('ex_in_rate');
-  const outCurEl = document.getElementById('ex_out_cur');
-  const outAmtEl = document.getElementById('ex_out_amt');
-  const costEl = document.getElementById('ex_out_cost');
-  
-  if (!inCurEl || !inAmtEl || !outAmtEl) return;
-  
-  const inCur = inCurEl.value;
-  const inAmt = parseFloat(inAmtEl.value) || 0;
-  const inRate = parseFloat(inRateEl?.value) || 0;
-  const outCur = outCurEl?.value || 'MGA';
-  
-  // 非人民币收入时，禁用出货成本
-  if (costEl) {
-    if (inCur !== 'CNY') {
-      costEl.value = '';
-      costEl.placeholder = '外币不计算';
-      costEl.disabled = true;
-      costEl.style.background = '#f0f0f0';
-    } else {
-      costEl.disabled = false;
-      costEl.style.background = '';
-      costEl.placeholder = '自动计算';
-    }
-  }
-  
-  if (inAmt <= 0 || inRate <= 0) return;
-  
-  let result = 0;
-  // 收入外币(非MGA非CNY)，支出MGA：金额 × 汇率
-  if (inCur !== 'MGA' && inCur !== 'CNY' && outCur === 'MGA') {
-    result = inAmt * inRate;
-    outAmtEl.value = result.toFixed(0);
-  }
-  // 收入MGA，支出CNY：金额 ÷ 汇率
-  else if (inCur === 'MGA' && outCur === 'CNY') {
-    result = inAmt / inRate;
-    outAmtEl.value = result.toFixed(2);
-  }
-  // 收入外币，支出CNY：先转MGA再转CNY
-  else if (inCur !== 'CNY' && inCur !== 'MGA' && outCur === 'CNY') {
-    const mga = state.currencies.find(c => c.code === 'MGA');
-    const mgaRate = mga?.rate || 690;
-    result = (inAmt * inRate) / mgaRate;
-    outAmtEl.value = result.toFixed(2);
-  }
-  // 收入CNY，支出外币：用出货成本计算
-  else if (inCur === 'CNY') {
-    calcOutCost();
-  }
+  // 已关闭自动换算：金额手动填写，汇率选填仅作记录
 }
 
 function saveRateFromExchange() {
@@ -1812,63 +1851,10 @@ function saveRateFromExchange() {
     localStorage.setItem('custom_rates', JSON.stringify(state.currencies));
     saveSettingsToCloud();
   }
-  calcOutCost();
 }
 
 function calcOutCost(source) {
-  const inCur = document.getElementById('ex_in_cur')?.value;
-  const inAmt = parseFloat(document.getElementById('ex_in_amt')?.value) || 0;
-  const outCur = document.getElementById('ex_out_cur')?.value;
-  const rateEl = document.getElementById('ex_rate');
-  const outAmtEl = document.getElementById('ex_out_amt');
-  const costEl = document.getElementById('ex_out_cost');
-  
-  if (!rateEl || !costEl || !outAmtEl) return;
-  if (inCur !== 'CNY' || outCur === 'CNY') return;
-  
-  // 如果汇率框为空，从设置读取
-  if (!rateEl.value) {
-    const c = state.currencies.find(x => x.code === outCur);
-    if (c && c.inverted) rateEl.value = c.rate;
-    else if (c && c.rate > 0) rateEl.value = (1 / c.rate).toFixed(2);
-  }
-  
-  const rate = parseFloat(rateEl.value) || 0;
-  const outAmt = parseFloat(outAmtEl.value) || 0;
-  const cost = parseFloat(costEl.value) || 0;
-  
-  if (rate <= 0) return;
-  
-  // 根据触发源反推
-  // 如果用户正在清空支出金额，不自动恢复
-  if (source === 'outAmt' && outAmtEl.value === '') {
-    costEl.value = '';
-    return;
-  }
-  if (source === 'cost' && costEl.value === '') {
-    return;
-  }
-  
-  if (source === 'cost' && cost > 0) {
-    // 改了成本 → 反推支出金额
-    outAmtEl.value = (cost * rate).toFixed(0);
-  } else if (source === 'outAmt' && outAmt > 0) {
-    // 改了支出金额 → 算成本
-    costEl.value = (outAmt / rate).toFixed(2);
-  } else if (source === 'rate' || source === 'inAmt') {
-    // 改了汇率或收入 → 重算支出和成本
-    if (inAmt > 0) {
-      outAmtEl.value = (inAmt * rate).toFixed(0);
-      costEl.value = inAmt.toFixed(2);
-    }
-  } else if (outAmt > 0) {
-    // 默认：有支出金额就算成本
-    costEl.value = (outAmt / rate).toFixed(2);
-  } else if (inAmt > 0) {
-    // 没有支出金额，用收入算
-    outAmtEl.value = (inAmt * rate).toFixed(0);
-    costEl.value = inAmt.toFixed(2);
-  }
+  // 已关闭自动换算：支出金额手动填写，不再反推成本/金额
 }
 
 
@@ -1918,7 +1904,7 @@ async function saveExchange() {
   const inRate = parseFloat(document.getElementById('ex_in_rate').value) || 0;
   const outCur = document.getElementById('ex_out_cur').value;
   const outAmt = parseFloat(document.getElementById('ex_out_amt').value) || 0;
-  const outCost = parseFloat(document.getElementById('ex_out_cost').value) || 0;
+  const outRate = parseFloat(document.getElementById('ex_rate').value) || 0;
   const desc = document.getElementById('ex_desc').value.trim() || '换汇';
 
   if (!date || !seg || inAmt <= 0 || outAmt <= 0) {
@@ -1926,37 +1912,42 @@ async function saveExchange() {
     return;
   }
 
-  // 只有收入是人民币时才计算利润
-  let profit = 0;
-  let profitStr = '';
-  if (inCur === 'CNY') {
-    profit = inAmt - outCost;
-    profitStr = ` | 利润${profit.toFixed(0)}`;
-  }
+  // 汇率选填：有填才写入摘要，不自动换算
+  let rateStr = '';
+  if (inRate > 0) rateStr += ` 进汇率${inRate}`;
+  if (outRate > 0) rateStr += ` 出汇率${outRate}`;
 
-  const fullDesc = `[换汇] @${currentUser?.username || ''}  ${desc} | IN:${inAmt}:${inCur} OUT:${outAmt}:${outCur}${profitStr}`;
+  const fullDesc = `[换汇] @${currentUser?.username || ''}  ${desc} | IN:${inAmt}:${inCur} OUT:${outAmt}:${outCur}${rateStr}`;
 
-  // 更新该板块库存
+  // 更新该板块库存：调入增加、调出减少
   const segInv = getSegInv(seg);
   segInv[inCur] = (segInv[inCur] || 0) + inAmt;
   segInv[outCur] = (segInv[outCur] || 0) - outAmt;
   saveInventory();
 
   try {
-    // 写入利润记录
+    // 分别记录收入、支出原币种（不折算）
     await sbFetch('transactions', {
       method: 'POST',
       body: JSON.stringify({
-        date, segment: seg, type: profit >= 0 ? '收入' : '支出',
-        category: '兑汇差价收入', currency: 'CNY',
-        amount: Math.abs(profit), pay, desc: fullDesc
+        date, segment: seg, type: '收入',
+        category: '换汇调入', currency: inCur,
+        amount: inAmt, pay, desc: fullDesc
       })
     });
-    alert(inCur === 'CNY' ? '已保存，利润：' + formatMoney(profit) : '已保存（外币换汇）');
+    await sbFetch('transactions', {
+      method: 'POST',
+      body: JSON.stringify({
+        date, segment: seg, type: '支出',
+        category: '换汇调出', currency: outCur,
+        amount: outAmt, pay, desc: fullDesc
+      })
+    });
+    alert('已保存（原币种记录，无自动换算）');
     document.getElementById('ex_in_amt').value = '';
     document.getElementById('ex_out_amt').value = '';
     document.getElementById('ex_in_rate').value = '';
-    document.getElementById('ex_out_cost').value = '';
+    document.getElementById('ex_rate').value = '';
     document.getElementById('ex_desc').value = '';
     await loadData();
     render();
@@ -2642,10 +2633,12 @@ function setInventory() {
   const cur = document.getElementById('inv_cur2').value;
   const val = parseFloat(document.getElementById('inv_set2').value);
   if (!seg || !cur || isNaN(val)) { alert('请填写完整'); return; }
+  // 仅改库存数字，不写订单、不改明细
   const segInv = getSegInv(seg);
   segInv[cur] = val;
   saveInventory();
-  alert(seg + ' 的 ' + cur + ' 已设为 ' + val);
+  alert('库存已校正为 ' + Number(val).toLocaleString() + ' ' + cur + '（未改动任何明细/订单）');
+  document.getElementById('inv_set2').value = '';
   render();
 }
 
