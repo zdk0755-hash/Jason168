@@ -232,7 +232,8 @@ let state = {
   transactions: [],
   payMethods: ['现金','微信','支付宝','银行卡','其他'],
   inventory: JSON.parse(localStorage.getItem('fx_inventory') || 'null') || { _total: {}, _segments: {} },
-  fxSegments: JSON.parse(localStorage.getItem('fx_segments') || 'null') || ['exchange']
+  fxSegments: JSON.parse(localStorage.getItem('fx_segments') || 'null') || ['exchange'],
+  cashSegments: JSON.parse(localStorage.getItem('cash_segments') || 'null') || ['exchange']
 };
 
 
@@ -256,6 +257,21 @@ async function loadSettingsFromCloud() {
         localStorage.setItem('fx_segments', JSON.stringify(state.fxSegments));
       }
     }
+    // 收银台板块配置
+    const cashData = await sbFetch('app_settings?Key=eq.cash_segments&select=value');
+    if (cashData && cashData.length && cashData[0].value) {
+      const parsed = typeof cashData[0].value === 'string' ? JSON.parse(cashData[0].value) : cashData[0].value;
+      if (Array.isArray(parsed)) {
+        state.cashSegments = parsed;
+        localStorage.setItem('cash_segments', JSON.stringify(state.cashSegments));
+      }
+    } else {
+      // 云端没有时用本地
+      const localCash = localStorage.getItem('cash_segments');
+      if (localCash) {
+        try { state.cashSegments = JSON.parse(localCash); } catch(e) {}
+      }
+    }
     // 汇率 - 合并本地和云端
     const rateData = await sbFetch('app_settings?Key=eq.rates&select=value');
     if (rateData && rateData.length && rateData[0].value) {
@@ -274,11 +290,9 @@ async function loadSettingsFromCloud() {
 }
 async function saveSettingsToCloud() {
   try {
-    // 保存板块
     await saveSetting('segments', state.segments);
-    // 保存换汇配置
     await saveSetting('fx_segments', state.fxSegments);
-    // 保存汇率
+    await saveSetting('cash_segments', state.cashSegments || ['exchange']);
     await saveSetting('rates', state.currencies);
   } catch(e) { console.log('save settings', e); }
 }
@@ -2565,14 +2579,16 @@ function toggleFxSeg(id, checked) {
 }
 
 function toggleCashSeg(id, checked) {
-  if (!state.cashSegments) state.cashSegments = [];
+  if (!Array.isArray(state.cashSegments)) state.cashSegments = [];
   if (checked) {
     if (!state.cashSegments.includes(id)) state.cashSegments.push(id);
   } else {
     state.cashSegments = state.cashSegments.filter(x => x !== id);
   }
   localStorage.setItem('cash_segments', JSON.stringify(state.cashSegments));
-  saveSettingsToCloud();
+  saveSettingsToCloud().then(() => {
+    console.log('cash_segments saved', state.cashSegments);
+  }).catch(e => alert('保存失败：' + e.message));
 }
 
 function addSegment() {
