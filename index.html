@@ -1795,8 +1795,16 @@ function renderExchange() {
     <div id="ex_preview" style="margin-top:12px;padding:10px;background:#F4F6F7;border-radius:6px;font-size:13px;display:none"></div>
   </div>
   <div class="card" style="border-left:4px solid #27AE60">
-    <h2 style="color:#27AE60;font-size:16px">💰 收银台（兑换店）</h2>
-    <p style="font-size:11px;color:#7F8C8D;margin-bottom:10px">日常收付直接在此录入，会同步兑换店库存；不必再走换汇。</p>
+    <h2 style="color:#27AE60;font-size:16px">💰 收银台</h2>
+    <p style="font-size:11px;color:#7F8C8D;margin-bottom:10px">可选板块（设置里勾选），收付同步到该板块库存，不必走换汇。</p>
+    ${(() => {
+      const cashSegs = state.segments.filter(s => (state.cashSegments || []).includes(s.id));
+      const opts = (cashSegs.length ? cashSegs : state.segments.filter(s => s.id==='exchange')).map(s =>
+        `<option value="${s.id}">${s.short || s.name}</option>`).join('');
+      return `<div style="margin-bottom:10px"><label>归属板块</label>
+        <select id="fx_cash_seg" style="max-width:240px">${opts}</select>
+      </div>`;
+    })()}
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
       <div style="background:#E8F6F3;padding:12px;border-radius:8px">
         <div style="font-size:13px;font-weight:600;color:#148F77;margin-bottom:8px">收入</div>
@@ -1887,22 +1895,24 @@ async function saveFxIncome() {
     return;
   }
   
-  const segInv = getSegInv('exchange');
+  const seg = document.getElementById('fx_cash_seg')?.value || 'exchange';
+  const segName = (state.segments.find(s => s.id === seg) || {}).short || seg;
+  const segInv = getSegInv(seg);
   segInv[cur] = (segInv[cur] || 0) + amt;
   saveInventory();
   
-  const desc = `[收银台] @${currentUser?.username||''} 兑换店收入 ${amt} ${cur} ${note}`;
+  const desc = `[收银台] @${currentUser?.username||''} ${segName}收入 ${amt} ${cur} ${note}`;
   
   try {
     await sbFetch('transactions', {
       method: 'POST',
       body: JSON.stringify({
-        date, segment: 'exchange', type: '收入',
+        date, segment: seg, type: '收入',
         category: '收银台收入', currency: cur,
         amount: amt, pay: '现金', desc
       })
     });
-    alert('收入已保存，库存已增加');
+    alert('收入已保存，' + segName + ' 库存已增加');
     document.getElementById('fx_in_amt').value = '';
     document.getElementById('fx_in_note').value = '';
     await loadData();
@@ -1923,23 +1933,24 @@ async function saveFxExpense() {
     return;
   }
   
-  // 支出减少兑换店库存
-  const segInv = getSegInv('exchange');
+  const seg = document.getElementById('fx_cash_seg')?.value || 'exchange';
+  const segName = (state.segments.find(s => s.id === seg) || {}).short || seg;
+  const segInv = getSegInv(seg);
   segInv[cur] = (segInv[cur] || 0) - amt;
   saveInventory();
   
-  const desc = `[收银台] @${currentUser?.username||''} 兑换店支出 ${amt} ${cur} ${note}`;
+  const desc = `[收银台] @${currentUser?.username||''} ${segName}支出 ${amt} ${cur} ${note}`;
   
   try {
     await sbFetch('transactions', {
       method: 'POST',
       body: JSON.stringify({
-        date, segment: 'exchange', type: '支出',
+        date, segment: seg, type: '支出',
         category: '收银台支出', currency: cur,
         amount: amt, pay: '现金', desc
       })
     });
-    alert('支出已保存，库存已减少');
+    alert('支出已保存，' + segName + ' 库存已减少');
     document.getElementById('fx_out_amt').value = '';
     document.getElementById('fx_out_note').value = '';
     await loadData();
@@ -2457,6 +2468,16 @@ function renderSettings() {
       </div>
     </div>`;
 
+    // 收银台板块配置
+    html += `<div class="card"><h2>收银台板块配置</h2>
+      <p style="font-size:12px;color:#7F8C8D;margin-bottom:8px">勾选后出现在收银台的「归属板块」下拉中（如兰花、movla、兑换店等）</p>
+      <div style="margin-bottom:10px">
+        ${state.segments.map(s => `<label style="display:inline-block;margin:4px 12px 4px 0;font-size:13px">
+          <input type="checkbox" ${((state.cashSegments||[]).includes(s.id))?'checked':''} onchange="toggleCashSeg('${s.id}', this.checked)"> ${s.short}
+        </label>`).join('')}
+      </div>
+    </div>`;
+
     // 板块管理
     html += `<div class="card"><h2>业务板块管理</h2>
       <div style="overflow-x:auto"><table>
@@ -2540,6 +2561,17 @@ function toggleFxSeg(id, checked) {
     state.fxSegments = state.fxSegments.filter(x => x !== id);
   }
   localStorage.setItem('fx_segments', JSON.stringify(state.fxSegments));
+  saveSettingsToCloud();
+}
+
+function toggleCashSeg(id, checked) {
+  if (!state.cashSegments) state.cashSegments = [];
+  if (checked) {
+    if (!state.cashSegments.includes(id)) state.cashSegments.push(id);
+  } else {
+    state.cashSegments = state.cashSegments.filter(x => x !== id);
+  }
+  localStorage.setItem('cash_segments', JSON.stringify(state.cashSegments));
   saveSettingsToCloud();
 }
 
